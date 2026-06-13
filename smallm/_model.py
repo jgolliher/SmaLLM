@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ._layers import TransformerBlock
+from ._layers import TransformerBlock, precompute_freqs_cis, apply_rotary_emb
 
 
 class SmaLLM(nn.Module):
@@ -17,7 +17,6 @@ class SmaLLM(nn.Module):
     Attributes:
         max_seq_len (int): Maximum sequence context window.
         token_embedding (nn.Embedding): Token vocabulary embedding lookup.
-        positional_embedding (nn.Embedding): Absolute positional embedding lookup.
         blocks (nn.ModuleList): Sequential stack of Transformer blocks.
         ln_f (nn.LayerNorm): Final layer normalization before output projection.
         lm_head (nn.Linear): Projection head evaluating output token logits.
@@ -47,12 +46,18 @@ class SmaLLM(nn.Module):
 
         # Embeddings
         self.token_embedding = nn.Embedding(vocab_size, d_model)
-        self.position_embedding = nn.Embedding(max_seq_len, d_model)
         self.drop = nn.Dropout(dropout)
+
+        # RoPE
+        freqs = precompute_freqs_cis(dim=d_model // n_heads, end=max_seq_len)
+        self.register_buffer("freq_cis", freqs, persistent=False)
 
         # Transformer stack
         self.blocks = nn.ModuleList(
-            [TransformerBlock(d_model, n_heads, max_seq_len, dropout) for _ in range(n_layers)]
+            [
+                TransformerBlock(d_model, n_heads, max_seq_len, dropout)
+                for _ in range(n_layers)
+            ]
         )
 
         # Final norm and output projection head
@@ -89,16 +94,16 @@ class SmaLLM(nn.Module):
             T <= self.max_seq_len
         ), f"Cannot forward sequence of length {T}, max is {self.max_seq_len}"
 
-        # Generate position indicies on-the-fly on the correct accelerator device
-        pos = torch.arange(0, T, dtype=torch.long, device=idx.device)
+        # Slice freq_cis to the current sequence length
+        freqs_cis = self.freq_cis[:T]
 
         # Combined lookups: Shape transitions from (B, T) to (B, T, C)
-        x = self.token_embedding(idx) + self.position_embedding(pos)
+        x = self.token_embedding(idx)
         x = self.drop(x)
 
         # Forward through the stacked blocks
         for block in self.blocks:
-            x = block(x)
+            x = block(x, freqs_cis)
 
         x = self.ln_f(x)
         logits = self.lm_head(x)  # Shape: (B, T, vocab_size)
