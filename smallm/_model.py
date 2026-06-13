@@ -67,6 +67,18 @@ class SmaLLM(nn.Module):
         # Weight tying
         self.token_embedding.weight = self.lm_head.weight
 
+        # Initialize all weights
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module: nn.Module):
+        """Initializes weights of the model according to GPT-2 standard."""
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
     def forward(
         self, idx: torch.Tensor, targets: torch.Tensor = None
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
