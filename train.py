@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader
 from datasets import load_dataset
 from transformers import AutoTokenizer
 
-from smallm.pytorch import SmaLLM, TrainConfig, train
+from smallm.pytorch import SmaLLM, TrainConfig, Trainer
 from smallm.data import PackedPretrainingDataset
 
 # --- Config ---------------------------------------------------------------
@@ -62,7 +62,10 @@ def main():
         grad_accum_steps=GRAD_ACCUM,
         compile=(device.type == "cuda"),
     )
-    train(model, infinite(dataloader), device, config)
+    # val_loader=None disables validation for now; pass an infinite val loader
+    # (e.g. from a held-out stream.take()/skip() split) to enable it.
+    trainer = Trainer(model, infinite(dataloader), None, device, config)
+    trainer.fit()
 
 
 if __name__ == "__main__":

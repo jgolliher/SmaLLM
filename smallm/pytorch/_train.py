@@ -171,168 +171,179 @@ class TrainConfig:
     best_ckpt_path: str = "smallm_best.pt"
 
 
-@torch.inference_mode()
-def estimate_loss(
-    model,
-    val_iter,
-    device: torch.device,
-    use_bf16: bool,
-    eval_iters: int,
-) -> float:
-    """Estimates mean validation loss over a fixed number of batches.
+class Trainer:
+    """Drives a single-GPU pre-training run.
 
-    Runs under ``torch.inference_mode`` (no autograd) and the same bf16 autocast
-    used in training, so the returned number is directly comparable to the
-    training loss. ``inference_mode`` handles gradients; ``model.eval()`` is still
-    needed because it controls module behavior (e.g. dropout), so we toggle it and
-    restore the caller's mode on exit.
-
-    Args:
-        model: The SmaLLM model (the uncompiled module is fine here).
-        val_iter: Iterator yielding ``(x, y)`` LongTensor batches from the
-            held-out validation set.
-        device: The torch device to evaluate on.
-        use_bf16: Whether to run the forward pass under bf16 autocast.
-        eval_iters: Number of validation batches to average over.
-
-    Returns:
-        float: Mean per-batch cross-entropy loss over ``eval_iters`` batches.
-    """
-    was_training = model.training
-    model.eval()
-    device_type = "cuda" if str(device).startswith("cuda") else "cpu"
-
-    running_loss = 0.0
-    for _ in tqdm(range(eval_iters), desc="evaluating", leave=False):
-        x, y = next(val_iter)
-        x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-        ctx = (
-            torch.autocast(device_type=device_type, dtype=torch.bfloat16)
-            if use_bf16
-            else nullcontext()
-        )
-        with ctx:
-            _, loss = model(x, y)
-        running_loss += loss.item()
-
-    if was_training:
-        model.train()
-    return running_loss / eval_iters
-
-
-def train(
-    model,
-    train_loader: DataLoader,
-    val_loader: DataLoader | None,
-    device: torch.device,
-    config: TrainConfig,
-):
-    """Runs the pre-training loop.
-
-    Uses bf16 autocast on CUDA (Ampere and newer support bf16 natively, so no
+    Holds the state that the loop threads together -- model, optimizer, the
+    (optionally compiled) forward callable, data iterators, and derived device
+    flags -- so the individual steps stay free of long argument lists. Uses bf16
+    autocast on CUDA (Ampere and newer support bf16 natively, so no
     ``GradScaler`` is needed), gradient accumulation to reach a large effective
-    batch size, and gradient-norm clipping. Both loaders are expected to be
-    "infinite" iterables of ``(x, y)`` integer-token batches (e.g. wrapping
-    ``PackedPretrainingDataset``); training stops after ``max_steps``.
+    batch size, and gradient-norm clipping.
+
+    Both loaders are expected to be "infinite" iterables of ``(x, y)``
+    integer-token batches (e.g. wrapping ``PackedPretrainingDataset``); training
+    stops after ``config.max_steps``. Call :meth:`fit` to run.
 
     Args:
         model: The SmaLLM model. Already moved to ``device`` by the caller.
         train_loader: Infinite iterable yielding ``(x, y)`` LongTensor batches.
         val_loader: Infinite iterable for validation, or ``None`` to disable it.
-            Must not run dry: ``estimate_loss`` pulls ``config.eval_iters``
+            Must not run dry: :meth:`_evaluate` pulls ``config.eval_iters``
             batches per eval without re-iterating.
         device: The torch device to train on.
         config: A ``TrainConfig`` of hyperparameters.
     """
-    device_type = "cuda" if str(device).startswith("cuda") else "cpu"
-    use_bf16 = device_type == "cuda" and torch.cuda.is_bf16_supported()
 
-    optimizer = configure_optimizers(
-        model, config.weight_decay, config.max_lr, config.betas, device_type
-    )
-
-    run_model = torch.compile(model) if config.compile else model
-    if device_type == "cuda":
-        torch.set_float32_matmul_precision("high")  # allow TF32 matmuls
-
-    train_iter = iter(train_loader)
-    # Guard the iter() call: iter(None) raises TypeError, so build val_iter only
-    # when a loader is provided. This is what makes validation truly optional.
-    val_iter = iter(val_loader) if val_loader is not None else None
-    model.train()
-
-    pbar = tqdm(range(config.max_steps), desc="training")
-    for step in pbar:
-        t0 = time.time()
-        lr = cosine_lr(
-            step, config.warmup_steps, config.max_steps, config.max_lr, config.min_lr
+    def __init__(
+        self,
+        model,
+        train_loader,
+        val_loader: DataLoader | None,
+        device: torch.device,
+        config: TrainConfig,
+    ):
+        self.model = model
+        self.device = device
+        self.config = config
+        self.device_type = "cuda" if str(device).startswith("cuda") else "cpu"
+        self.use_bf16 = (
+            self.device_type == "cuda" and torch.cuda.is_bf16_supported()
         )
-        for group in optimizer.param_groups:
-            group["lr"] = lr
 
-        optimizer.zero_grad(set_to_none=True)
+        self.optimizer = configure_optimizers(
+            model, config.weight_decay, config.max_lr, config.betas, self.device_type
+        )
+        self.run_model = torch.compile(model) if config.compile else model
+        if self.device_type == "cuda":
+            torch.set_float32_matmul_precision("high")  # allow TF32 matmuls
+
+        self.train_iter = iter(train_loader)
+        # iter(None) raises TypeError, so build val_iter only when a loader is
+        # provided. This is what makes validation truly optional.
+        self.val_iter = iter(val_loader) if val_loader is not None else None
+        self.best_val = float("inf")
+
+    def _autocast_ctx(self):
+        """The bf16 autocast context (or a no-op), shared by train and eval."""
+        if self.use_bf16:
+            return torch.autocast(device_type=self.device_type, dtype=torch.bfloat16)
+        return nullcontext()
+
+    def _train_step(self) -> tuple[float, float, int]:
+        """Runs one optimizer step over ``grad_accum_steps`` micro-batches.
+
+        Returns:
+            (loss_accum, grad_norm, tokens) for the step. ``loss_accum`` is the
+            mean micro-batch loss; ``tokens`` is the number of tokens seen.
+        """
+        self.optimizer.zero_grad(set_to_none=True)
         loss_accum = 0.0
-        for _ in range(config.grad_accum_steps):
-            x, y = next(train_iter)
-            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-            ctx = (
-                torch.autocast(device_type=device_type, dtype=torch.bfloat16)
-                if use_bf16
-                else nullcontext()
-            )
-            with ctx:
-                _, loss = run_model(x, y)
+        for _ in range(self.config.grad_accum_steps):
+            x, y = next(self.train_iter)
+            x = x.to(self.device, non_blocking=True)
+            y = y.to(self.device, non_blocking=True)
+            with self._autocast_ctx():
+                _, loss = self.run_model(x, y)
             # Scale so accumulated grads average (not sum) over micro-batches.
-            loss = loss / config.grad_accum_steps
+            loss = loss / self.config.grad_accum_steps
             loss_accum += loss.item()
             loss.backward()
 
-        if config.grad_clip > 0:
+        if self.config.grad_clip > 0:
             grad_norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), config.grad_clip
+                self.model.parameters(), self.config.grad_clip
             )
         else:
             grad_norm = 0.0
-        optimizer.step()
+        self.optimizer.step()
 
-        if device_type == "cuda":
-            torch.cuda.synchronize()
-        dt = time.time() - t0
+        tokens = x.numel() * self.config.grad_accum_steps
+        return loss_accum, float(grad_norm), tokens
 
-        tokens = x.numel() * config.grad_accum_steps
-        pbar.set_postfix(
-            loss=f"{loss_accum:.4f}",
-            lr=f"{lr:.2e}",
-            tok_s=f"{tokens / dt:,.0f}",
+    @torch.inference_mode()
+    def _evaluate(self) -> float:
+        """Mean validation loss over ``config.eval_iters`` batches.
+
+        Runs the uncompiled model under the same bf16 autocast as training, so
+        the number is directly comparable to the training loss. ``inference_mode``
+        covers gradients; ``model.eval()`` covers module behavior (e.g. dropout),
+        so we toggle it and restore the caller's mode on exit.
+        """
+        was_training = self.model.training
+        self.model.eval()
+        running_loss = 0.0
+        for _ in tqdm(range(self.config.eval_iters), desc="evaluating", leave=False):
+            x, y = next(self.val_iter)
+            x = x.to(self.device, non_blocking=True)
+            y = y.to(self.device, non_blocking=True)
+            with self._autocast_ctx():
+                _, loss = self.model(x, y)
+            running_loss += loss.item()
+        if was_training:
+            self.model.train()
+        return running_loss / self.config.eval_iters
+
+    def _save_checkpoint(self, path: str, step: int):
+        """Saves model weights, step, and config to ``path``."""
+        torch.save(
+            {"model": self.model.state_dict(), "step": step, "config": self.config},
+            path,
         )
 
-        # Run validation. ``config.eval_every`` is checked before the modulo so
-        # eval_every == 0 disables it instead of raising ZeroDivisionError.
-        if (
-            val_iter is not None
-            and config.eval_every
-            and (step % config.eval_every == 0 or step == config.max_steps - 1)
-        ):
-            val_loss = estimate_loss(
-                model, val_iter, device, use_bf16, eval_iters=config.eval_iters
-            )
-            tqdm.write(f"step {step:5d} | val_loss {val_loss:.4f}")
+    def fit(self):
+        """Runs the training loop to ``config.max_steps`` and checkpoints."""
+        cfg = self.config
+        self.model.train()
 
-        if step % config.log_every == 0 or step == config.max_steps - 1:
-            tqdm.write(
-                f"step {step:5d} | loss {loss_accum:.4f} | lr {lr:.2e} | "
-                f"grad_norm {float(grad_norm):.2f} | {dt * 1000:.0f} ms | "
-                f"{tokens / dt:,.0f} tok/s"
+        pbar = tqdm(range(cfg.max_steps), desc="training")
+        for step in pbar:
+            t0 = time.time()
+            lr = cosine_lr(
+                step, cfg.warmup_steps, cfg.max_steps, cfg.max_lr, cfg.min_lr
+            )
+            for group in self.optimizer.param_groups:
+                group["lr"] = lr
+
+            loss_accum, grad_norm, tokens = self._train_step()
+
+            if self.device_type == "cuda":
+                torch.cuda.synchronize()
+            dt = time.time() - t0
+
+            pbar.set_postfix(
+                loss=f"{loss_accum:.4f}",
+                lr=f"{lr:.2e}",
+                tok_s=f"{tokens / dt:,.0f}",
             )
 
-        if config.ckpt_every and step > 0 and step % config.ckpt_every == 0:
-            torch.save(
-                {"model": model.state_dict(), "step": step, "config": config},
-                config.ckpt_path,
-            )
+            # Validation. cfg.eval_every is checked before the modulo so
+            # eval_every == 0 disables it instead of raising ZeroDivisionError;
+            # the whole block is skipped when no val loader was provided.
+            if (
+                self.val_iter is not None
+                and cfg.eval_every
+                and (step % cfg.eval_every == 0 or step == cfg.max_steps - 1)
+            ):
+                val_loss = self._evaluate()
+                tqdm.write(f"step {step:5d} | val_loss {val_loss:.4f}")
+                if val_loss < self.best_val:
+                    self.best_val = val_loss
+                    self._save_checkpoint(cfg.best_ckpt_path, step)
+                    tqdm.write(
+                        f"step {step:5d} | new best val_loss {val_loss:.4f} "
+                        f"-> {cfg.best_ckpt_path}"
+                    )
 
-    torch.save(
-        {"model": model.state_dict(), "step": config.max_steps, "config": config},
-        config.ckpt_path,
-    )
-    print(f"done. final checkpoint -> {config.ckpt_path}")
+            if step % cfg.log_every == 0 or step == cfg.max_steps - 1:
+                tqdm.write(
+                    f"step {step:5d} | loss {loss_accum:.4f} | lr {lr:.2e} | "
+                    f"grad_norm {grad_norm:.2f} | {dt * 1000:.0f} ms | "
+                    f"{tokens / dt:,.0f} tok/s"
+                )
+
+            if cfg.ckpt_every and step > 0 and step % cfg.ckpt_every == 0:
+                self._save_checkpoint(cfg.ckpt_path, step)
+
+        self._save_checkpoint(cfg.ckpt_path, cfg.max_steps)
+        print(f"done. final checkpoint -> {cfg.ckpt_path}")
