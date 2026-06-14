@@ -174,7 +174,7 @@ class TrainConfig:
 class Trainer:
     """Drives a single-GPU pre-training run.
 
-    Holds the state that the loop threads together -- model, optimizer, the
+    Holds the state that the loop threads together: model, optimizer, the
     (optionally compiled) forward callable, data iterators, and derived device
     flags -- so the individual steps stay free of long argument lists. Uses bf16
     autocast on CUDA (Ampere and newer support bf16 natively, so no
@@ -207,9 +207,7 @@ class Trainer:
         self.device = device
         self.config = config
         self.device_type = "cuda" if str(device).startswith("cuda") else "cpu"
-        self.use_bf16 = (
-            self.device_type == "cuda" and torch.cuda.is_bf16_supported()
-        )
+        self.use_bf16 = self.device_type == "cuda" and torch.cuda.is_bf16_supported()
 
         self.optimizer = configure_optimizers(
             model, config.weight_decay, config.max_lr, config.betas, self.device_type

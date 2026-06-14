@@ -34,9 +34,7 @@ def main():
 
     tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
 
-    stream = load_dataset(
-        "HuggingFaceFW/fineweb-edu", split="train", streaming=True
-    )
+    stream = load_dataset("HuggingFaceFW/fineweb-edu", split="train", streaming=True)
     dataset = PackedPretrainingDataset(stream, tokenizer, seq_len=SEQ_LEN)
     dataloader = DataLoader(
         dataset,
@@ -64,7 +62,13 @@ def main():
     )
     # val_loader=None disables validation for now; pass an infinite val loader
     # (e.g. from a held-out stream.take()/skip() split) to enable it.
-    trainer = Trainer(model, infinite(dataloader), None, device, config)
+    trainer = Trainer(
+        model=model,
+        train_loader=infinite(dataloader),
+        val_loader=None,
+        device=device,
+        config=config,
+    )
     trainer.fit()
 
 
