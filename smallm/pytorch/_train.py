@@ -224,7 +224,7 @@ def train(
     model,
     train_loader: DataLoader,
     val_loader: DataLoader,
-    device: torch.Device,
+    device: torch.device,
     config: TrainConfig,
 ):
     """Runs the pre-training loop.
