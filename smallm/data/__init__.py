@@ -6,4 +6,8 @@ but if I did, then I'd have to build dataset for that since
 TensorFlow's API is... quite horrible!
 """
 
-from ._pretrain_dataset import PretrainingDataset, TokenizerCollate
+from ._pretrain_dataset import (
+    PretrainingDataset,
+    TokenizerCollate,
+    PackedPretrainingDataset,
+)

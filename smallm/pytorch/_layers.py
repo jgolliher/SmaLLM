@@ -18,7 +18,7 @@ def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0):
         theta (float): The base scale for the frequency calculations. Defaults to 10000.0.
 
     Returns:
-        torch.Tensor: A complex tensor of shape (end, dim // 2) containing the 
+        torch.Tensor: A complex tensor of shape (end, dim // 2) containing the
             rotational frequencies.
     """
     freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
@@ -34,11 +34,11 @@ def reshape_for_broadcast(freqs_cis: torch.Tensor, x: torch.Tensor):
 
     Args:
         freqs_cis (torch.Tensor): The precomputed complex frequencies of shape (seq_len, head_dim // 2).
-        x (torch.Tensor): The input tensor (Queries or Keys) reshaped as complex numbers, 
+        x (torch.Tensor): The input tensor (Queries or Keys) reshaped as complex numbers,
             typically of shape (batch_size, seq_len, n_heads, head_dim // 2).
 
     Returns:
-        torch.Tensor: The frequencies tensor reshaped to (1, seq_len, 1, head_dim // 2) 
+        torch.Tensor: The frequencies tensor reshaped to (1, seq_len, 1, head_dim // 2)
             so it can be broadcast-multiplied with the input tensor.
     """
     ndim = x.ndim
@@ -56,9 +56,9 @@ def apply_rotary_emb(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Applies Rotary Position Embeddings (RoPE) to the Queries and Keys.
 
-    This function reshapes the real-valued Query and Key tensors into complex numbers, 
-    rotates them in the complex plane using the precomputed frequencies, and then 
-    reshapes them back to real numbers. This natively injects relative positional 
+    This function reshapes the real-valued Query and Key tensors into complex numbers,
+    rotates them in the complex plane using the precomputed frequencies, and then
+    reshapes them back to real numbers. This natively injects relative positional
     information into the attention mechanism.
 
     Args:
@@ -67,7 +67,7 @@ def apply_rotary_emb(
         freqs_cis (torch.Tensor): The precomputed frequencies for the current sequence length.
 
     Returns:
-        tuple[torch.Tensor, torch.Tensor]: The rotated Query and Key tensors, cast back 
+        tuple[torch.Tensor, torch.Tensor]: The rotated Query and Key tensors, cast back
             to their original data types and shapes.
     """
     xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
@@ -92,8 +92,6 @@ class CausalSelfAttention(nn.Module):
         qkv_proj (nn.Linear): Linear layer for combined Q, K, and V projections.
         out_proj (nn.Linear): Linear leyer to project concatenated head outputs
             back to ``d_model`` space.
-        mask (torch.Tensor): A lower-triangular matrix buffer of shape
-            (1,1 ``max_seq_len``, ``max_seq_len``) used to mask future tokens.
     """
 
     def __init__(
@@ -124,13 +122,8 @@ class CausalSelfAttention(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.resid_drop = nn.Dropout(dropout)
 
-        # Lower-triangular causal mask
-        self.register_buffer(
-            "mask",
-            torch.tril(torch.ones(max_seq_len, max_seq_len)).view(
-                1, 1, max_seq_len, max_seq_len
-            ),
-        )
+        # Flag the residual projection for GPT-2 scaled init (see SmaLLM._init_weights)
+        self.out_proj.SCALE_INIT = True
 
     def forward(self, x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
         """Executes the forward pass for causal multi-head self-attention.
@@ -162,16 +155,14 @@ class CausalSelfAttention(nn.Module):
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
 
-        # Apply causal mask slice matching current sequence length
-        # attn_mask will be True where we want to ignore tokens
-        attn_mask = self.mask[:, :, :T, :T] == 0
-
-        # Efficient scaled-dot product attention (will use FlashAttention if hardware supports it)
+        # Efficient scaled-dot product attention (will use FlashAttention if
+        # hardware supports it). is_causal=True applies the lower-triangular
+        # causal mask internally without materializing it.
         out = F.scaled_dot_product_attention(
             q,
             k,
             v,
-            attn_mask=attn_mask,
+            is_causal=True,
             dropout_p=self.dropout if self.training else 0.0,
         )
 
@@ -198,10 +189,13 @@ class FeedForward(nn.Module):
             d_model: Total dimension of the input embeddings.
         """
         super().__init__()
+        down_proj = nn.Linear(4 * d_model, d_model)
+        # Flag the residual projection for GPT-2 scaled init (see SmaLLM._init_weights)
+        down_proj.SCALE_INIT = True
         self.net = nn.Sequential(
             nn.Linear(d_model, 4 * d_model),
             nn.GELU(),
-            nn.Linear(4 * d_model, d_model),
+            down_proj,
             nn.Dropout(dropout),
         )
 
@@ -221,14 +215,14 @@ class TransformerBlock(nn.Module):
     """A single Decoder-only Transformer layer utilizing pre-layer normalization.
 
     This block chains causal multi-head attention and a feed-forward network
-    together using LayerNorm and residual add operations to combat vanishing gradients.
+    together using RMSNorm and residual add operations to combat vanishing gradients.
     It is an implementation of the Decoder from the original Transformer paper and
     is essentially equal to the `nn.TransformerDecoderLayer`.
 
     Attributes:
-        ln1 (nn.LayerNorm): Layer normalization applied before self-attention.
+        ln1 (nn.RMSNorm): Layer normalization applied before self-attention.
         attn (CausalSelfAttention): Causal self-attention layer module.
-        ln2 (nn.LayerNorm): Layer normalization applied before the feed-forward network.
+        ln2 (nn.RMSNorm): Layer normalization applied before the feed-forward network.
         ffn (FeedForward): Feed-forward network (swappable for MoE).
     """
 
@@ -243,9 +237,9 @@ class TransformerBlock(nn.Module):
             max_seq_len: Maximum context window.
         """
         super().__init__()
-        self.ln1 = nn.LayerNorm(d_model)
+        self.ln1 = nn.RMSNorm(d_model)
         self.attn = CausalSelfAttention(d_model, n_heads, max_seq_len, dropout)
-        self.ln2 = nn.LayerNorm(d_model)
+        self.ln2 = nn.RMSNorm(d_model)
         self.ffn = FeedForward(d_model, dropout)
 
     def forward(self, x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:

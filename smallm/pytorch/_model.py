@@ -1,5 +1,7 @@
 """SmaLLM Model Architecture."""
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -18,7 +20,7 @@ class SmaLLM(nn.Module):
         max_seq_len (int): Maximum sequence context window.
         token_embedding (nn.Embedding): Token vocabulary embedding lookup.
         blocks (nn.ModuleList): Sequential stack of Transformer blocks.
-        ln_f (nn.LayerNorm): Final layer normalization before output projection.
+        ln_f (nn.RMSNorm): Final layer normalization before output projection.
         lm_head (nn.Linear): Projection head evaluating output token logits.
     """
 
@@ -29,7 +31,7 @@ class SmaLLM(nn.Module):
         n_heads: int,
         n_layers: int,
         max_seq_len: int,
-        dropout: float = 0.1,
+        dropout: float = 0.0,
     ):
         """Initializes the main language model.
 
@@ -39,10 +41,12 @@ class SmaLLM(nn.Module):
             n_heads: Number of parallel attention heads.
             n_layers: The depth or total number of Transformer blocks to stack.
             max_seq_len: Maximum sequence context window length.
+            dropout: Dropout rate. Defaults to 0.0 for pre-training.
         """
 
         super().__init__()
         self.max_seq_len = max_seq_len
+        self.n_layers = n_layers
 
         # Embeddings
         self.token_embedding = nn.Embedding(vocab_size, d_model)
@@ -61,23 +65,32 @@ class SmaLLM(nn.Module):
         )
 
         # Final norm and output projection head
-        self.ln_f = nn.LayerNorm(d_model)
+        self.ln_f = nn.RMSNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
 
-        # Weight tying
-        self.token_embedding.weight = self.lm_head.weight
-
-        # Initialize all weights
+        # Initialize all weights, then tie (so the shared tensor is initialized once)
         self.apply(self._init_weights)
 
+        # Weight tying: embedding and output projection share one weight matrix
+        self.token_embedding.weight = self.lm_head.weight
+
     def _init_weights(self, module: nn.Module):
-        """Initializes weights of the model according to GPT-2 standard."""
+        """Initializes weights of the model according to GPT-2 standard.
+
+        Linear and embedding weights are drawn from N(0, 0.02). Residual output
+        projections (flagged with ``SCALE_INIT``) are additionally scaled by
+        ``1 / sqrt(2 * n_layers)`` so the residual stream variance does not grow
+        with depth (GPT-2 / nanoGPT convention).
+        """
         if isinstance(module, nn.Linear):
-            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            std = 0.02
+            if getattr(module, "SCALE_INIT", False):
+                std /= math.sqrt(2 * self.n_layers)
+            nn.init.normal_(module.weight, mean=0.0, std=std)
             if module.bias is not None:
                 nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
-            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
     def forward(
         self, idx: torch.Tensor, targets: torch.Tensor = None
