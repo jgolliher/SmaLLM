@@ -223,7 +223,7 @@ def estimate_loss(
 def train(
     model,
     train_loader: DataLoader,
-    val_loader: DataLoader,
+    val_loader: DataLoader | None,
     device: torch.device,
     config: TrainConfig,
 ):
@@ -231,13 +231,16 @@ def train(
 
     Uses bf16 autocast on CUDA (Ampere and newer support bf16 natively, so no
     ``GradScaler`` is needed), gradient accumulation to reach a large effective
-    batch size, and gradient-norm clipping. The dataloader is expected to be an
-    "infinite" iterable of ``(x, y)`` integer-token batches (e.g. wrapping
-    ``PackedPretrainingDataset``); iteration stops after ``max_steps``.
+    batch size, and gradient-norm clipping. Both loaders are expected to be
+    "infinite" iterables of ``(x, y)`` integer-token batches (e.g. wrapping
+    ``PackedPretrainingDataset``); training stops after ``max_steps``.
 
     Args:
         model: The SmaLLM model. Already moved to ``device`` by the caller.
-        dataloader: Iterable yielding ``(x, y)`` LongTensor batches.
+        train_loader: Infinite iterable yielding ``(x, y)`` LongTensor batches.
+        val_loader: Infinite iterable for validation, or ``None`` to disable it.
+            Must not run dry: ``estimate_loss`` pulls ``config.eval_iters``
+            batches per eval without re-iterating.
         device: The torch device to train on.
         config: A ``TrainConfig`` of hyperparameters.
     """
@@ -253,7 +256,9 @@ def train(
         torch.set_float32_matmul_precision("high")  # allow TF32 matmuls
 
     train_iter = iter(train_loader)
-    val_iter = iter(val_loader)  # What will hapen if ``val_loader`` is None?
+    # Guard the iter() call: iter(None) raises TypeError, so build val_iter only
+    # when a loader is provided. This is what makes validation truly optional.
+    val_iter = iter(val_loader) if val_loader is not None else None
     model.train()
 
     pbar = tqdm(range(config.max_steps), desc="training")
@@ -301,12 +306,15 @@ def train(
             tok_s=f"{tokens / dt:,.0f}",
         )
 
-        # Run validation
-        if val_iter is not None and (
-            step % config.eval_every == 0 or step == config.max_steps - 1
+        # Run validation. ``config.eval_every`` is checked before the modulo so
+        # eval_every == 0 disables it instead of raising ZeroDivisionError.
+        if (
+            val_iter is not None
+            and config.eval_every
+            and (step % config.eval_every == 0 or step == config.max_steps - 1)
         ):
             val_loss = estimate_loss(
-                run_model, val_iter, device, use_bf16, eval_iters=config.eval_iters
+                model, val_iter, device, use_bf16, eval_iters=config.eval_iters
             )
             tqdm.write(f"step {step:5d} | val_loss {val_loss:.4f}")
 
