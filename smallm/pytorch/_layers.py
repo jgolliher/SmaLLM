@@ -92,6 +92,8 @@ class CausalSelfAttention(nn.Module):
         qkv_proj (nn.Linear): Linear layer for combined Q, K, and V projections.
         out_proj (nn.Linear): Linear leyer to project concatenated head outputs
             back to ``d_model`` space.
+        q_norm (nn.RMSNorm): Per-head QK-norm applied to queries before RoPE.
+        k_norm (nn.RMSNorm): Per-head QK-norm applied to keys before RoPE.
     """
 
     def __init__(
@@ -122,6 +124,11 @@ class CausalSelfAttention(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.resid_drop = nn.Dropout(dropout)
 
+        # QK-norm: per-head RMSNorm on queries and keys (applied before RoPE).
+        # Stabilizes attention logits and lets training tolerate a higher LR.
+        self.q_norm = nn.RMSNorm(self.head_dim)
+        self.k_norm = nn.RMSNorm(self.head_dim)
+
         # Flag the residual projection for GPT-2 scaled init (see SmaLLM._init_weights)
         self.out_proj.SCALE_INIT = True
 
@@ -148,6 +155,10 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_heads, self.head_dim)
         v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
 
+        # QK-norm (per head, over head_dim) before applying RoPE
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+
         # Apply RoPE
         q, k = apply_rotary_emb(q, k, freqs_cis)
 
@@ -172,43 +183,55 @@ class CausalSelfAttention(nn.Module):
 
 
 class FeedForward(nn.Module):
-    """A standard multi-layer perceptron block used in Transformer blocks.
+    """A SwiGLU feed-forward network used in Transformer blocks.
 
-    This module maps features up into a higher-dimensional space, applies a
-    non-linear activation function, and maps them back down to the model dimension..
+    Implements the gated SwiGLU variant (Shazeer, 2020) used by Llama-family
+    models: a gate projection and an up projection are combined as
+    ``SiLU(gate(x)) * up(x)`` before the down projection. All projections are
+    bias-free. The hidden dimension is set to ~8/3 * d_model (rounded up to a
+    multiple of 64) so the parameter count stays close to a standard 4x GELU MLP
+    despite the extra projection.
 
     Attributes:
-        net (nn.Sequential): Sequential container managing the scaling up,
-            GELU activation, and scaling back down operations.
+        gate_proj (nn.Linear): Projection feeding the SiLU gate.
+        up_proj (nn.Linear): Projection multiplied elementwise by the gated value.
+        down_proj (nn.Linear): Projection back to d_model (the residual output).
+        dropout (nn.Dropout): Dropout applied after the down projection.
     """
 
     def __init__(self, d_model: int, dropout: float = 0.0):
-        """Initializes the FeedForward network.
+        """Initializes the SwiGLU FeedForward network.
 
         Args:
             d_model: Total dimension of the input embeddings.
+            dropout: Dropout rate applied after the down projection.
         """
         super().__init__()
-        down_proj = nn.Linear(4 * d_model, d_model)
+        # ~8/3 * d_model keeps the param count close to a 4x GELU MLP (which has
+        # two matrices instead of three); round up to a multiple of 64 for
+        # Tensor-Core-friendly matmul shapes.
+        hidden = int(8 * d_model / 3)
+        hidden = 64 * ((hidden + 63) // 64)
+
+        self.gate_proj = nn.Linear(d_model, hidden, bias=False)
+        self.up_proj = nn.Linear(d_model, hidden, bias=False)
+        self.down_proj = nn.Linear(hidden, d_model, bias=False)
+        self.dropout = nn.Dropout(dropout)
+
         # Flag the residual projection for GPT-2 scaled init (see SmaLLM._init_weights)
-        down_proj.SCALE_INIT = True
-        self.net = nn.Sequential(
-            nn.Linear(d_model, 4 * d_model),
-            nn.GELU(),
-            down_proj,
-            nn.Dropout(dropout),
-        )
+        self.down_proj.SCALE_INIT = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Executes the forward pass for the FeedForward network.
+        """Executes the forward pass for the SwiGLU network.
 
         Args:
             x: Input tensor from the attention block, shape (B, T, C).
 
         Returns:
-            A torch.Tensor of shape (B, T, C) after non-linear expansion and projection.
+            A torch.Tensor of shape (B, T, C) after the gated expansion and projection.
         """
-        return self.net(x)
+        x = F.silu(self.gate_proj(x)) * self.up_proj(x)
+        return self.dropout(self.down_proj(x))
 
 
 class TransformerBlock(nn.Module):
