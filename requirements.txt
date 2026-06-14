@@ -1,5 +1,0 @@
-torch>=2.12
-transformers>=5.9
-datasets>=4.8
-tqdm>=4.67
-numpy>=2.0
