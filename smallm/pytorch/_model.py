@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ._layers import TransformerBlock, precompute_freqs_cis, apply_rotary_emb
+from ._layers import TransformerBlock, precompute_freqs_cis
 
 
 class SmaLLM(nn.Module):
