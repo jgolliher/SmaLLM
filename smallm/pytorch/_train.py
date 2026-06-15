@@ -52,6 +52,7 @@ LLM pre-training because the model sees almost every token exactly once.
 from __future__ import annotations
 
 import math
+import os
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -152,6 +153,8 @@ class TrainConfig:
         eval_every: Steps between validation runs (0 disables).
         eval_iters: How many val batches to average over.
         best_ckpt_path: Optional, for best-val checkpoint.
+        resume_path: Checkpoint to resume from. Empty (default) starts fresh; a
+            path that does not exist is also treated as a fresh start.
     """
 
     max_steps: int = 1000
@@ -169,6 +172,7 @@ class TrainConfig:
     eval_every: int = 250
     eval_iters: int = 50
     best_ckpt_path: str = "smallm_best.pt"
+    resume_path: str = ""
 
 
 class Trainer:
@@ -283,18 +287,58 @@ class Trainer:
         return running_loss / self.config.eval_iters
 
     def _save_checkpoint(self, path: str, step: int):
-        """Saves model weights, step, and config to ``path``."""
+        """Saves model, optimizer, step, best-val, and config to ``path``.
+
+        The optimizer state and ``best_val`` are included (alongside the model
+        weights) so a run can resume with AdamW's momentum/variance intact and
+        the LR schedule aligned to ``step``.
+        """
         torch.save(
-            {"model": self.model.state_dict(), "step": step, "config": self.config},
+            {
+                "model": self.model.state_dict(),
+                "optimizer": self.optimizer.state_dict(),
+                "step": step,
+                "best_val": self.best_val,
+                "config": self.config,
+            },
             path,
         )
+
+    def _load_checkpoint(self, path: str) -> int:
+        """Restores model, optimizer, and best-val state from ``path``.
+
+        ``weights_only=False`` is required because the checkpoint stores the
+        ``TrainConfig`` dataclass, not just tensors. Only load checkpoints you
+        trust.
+
+        Args:
+            path: Checkpoint file written by :meth:`_save_checkpoint`.
+
+        Returns:
+            int: The step to resume training from (one past the saved step).
+        """
+        ckpt = torch.load(path, map_location=self.device, weights_only=False)
+        self.model.load_state_dict(ckpt["model"])
+        self.optimizer.load_state_dict(ckpt["optimizer"])
+        self.best_val = ckpt.get("best_val", float("inf"))
+        return ckpt["step"] + 1
 
     def fit(self):
         """Runs the training loop to ``config.max_steps`` and checkpoints."""
         cfg = self.config
         self.model.train()
 
-        pbar = tqdm(range(cfg.max_steps), desc="training")
+        start_step = 0
+        if cfg.resume_path and os.path.exists(cfg.resume_path):
+            start_step = self._load_checkpoint(cfg.resume_path)
+            print(f"resumed from {cfg.resume_path} at step {start_step}")
+
+        pbar = tqdm(
+            range(start_step, cfg.max_steps),
+            desc="training",
+            initial=start_step,
+            total=cfg.max_steps,
+        )
         for step in pbar:
             t0 = time.time()
             lr = cosine_lr(

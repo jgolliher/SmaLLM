@@ -7,6 +7,8 @@ decoder-only model on a single GPU. Tuned as a starting point for an RTX 3090
     python train.py
 """
 
+import hashlib
+
 import torch
 from torch.utils.data import DataLoader
 from datasets import load_dataset
@@ -17,9 +19,10 @@ from smallm.data import PackedPretrainingDataset
 
 # --- Config ---------------------------------------------------------------
 SEQ_LEN = 1024
-MICRO_BATCH = 8  # per-step micro-batch; lower if you hit OOM
+MICRO_BATCH = 16  # per-step micro-batch; lower if you hit OOM
 GRAD_ACCUM = 8  # effective batch = MICRO_BATCH * GRAD_ACCUM
 NUM_WORKERS = 4
+VAL_MOD = 1000  # ~1/VAL_MOD of documents are held out for validation
 
 
 def infinite(dataloader):
@@ -29,15 +32,52 @@ def infinite(dataloader):
             yield batch
 
 
+def in_val(example, mod=VAL_MOD):
+    """Returns True for the ~1/mod of documents reserved for validation.
+
+    Assignment is by a stable hash of the document ``id``, so a document always
+    lands in the same split regardless of stream order, run, or worker process.
+    ``hashlib`` is used rather than the builtin ``hash`` because the latter is
+    salted per process and would disagree across DataLoader workers.
+
+    Args:
+        example: A dataset record with an ``id`` field.
+        mod: Inverse fraction held out (e.g. 1000 holds out ~0.1%).
+
+    Returns:
+        bool: True if the document belongs to the validation split.
+    """
+    digest = hashlib.md5(example["id"].encode()).hexdigest()
+    return int(digest, 16) % mod == 0
+
+
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
 
+    # FineWeb-edu ships only a "train" split, so we carve a held-out validation
+    # set from it with a deterministic id hash. The two filters partition every
+    # document, so train and val are disjoint by construction.
     stream = load_dataset("HuggingFaceFW/fineweb-edu", split="train", streaming=True)
-    dataset = PackedPretrainingDataset(stream, tokenizer, seq_len=SEQ_LEN)
-    dataloader = DataLoader(
-        dataset,
+
+    # --- TRAIN DATASET ---
+    train_stream = stream.filter(lambda ex: not in_val(ex))
+    train_dataset = PackedPretrainingDataset(train_stream, tokenizer, seq_len=SEQ_LEN)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=MICRO_BATCH,
+        num_workers=NUM_WORKERS,
+        pin_memory=(device.type == "cuda"),
+        drop_last=True,
+    )
+    next(iter(train_loader))
+
+    # --- VAL DATASET ---
+    val_stream = stream.filter(in_val)
+    val_dataset = PackedPretrainingDataset(val_stream, tokenizer, seq_len=SEQ_LEN)
+    val_loader = DataLoader(
+        val_dataset,
         batch_size=MICRO_BATCH,
         num_workers=NUM_WORKERS,
         pin_memory=(device.type == "cuda"),
@@ -58,14 +98,15 @@ def main():
         max_steps=2000,
         warmup_steps=100,
         grad_accum_steps=GRAD_ACCUM,
+        max_lr=1.5e-3,  # QK-norm tolerates a higher LR than the GPT-2 6e-4 default
+        min_lr=1.5e-4,  # keep the conventional 10:1 peak-to-floor ratio
         compile=(device.type == "cuda"),
     )
-    # val_loader=None disables validation for now; pass an infinite val loader
-    # (e.g. from a held-out stream.take()/skip() split) to enable it.
+
     trainer = Trainer(
         model=model,
-        train_loader=infinite(dataloader),
-        val_loader=None,
+        train_loader=infinite(train_loader),
+        val_loader=infinite(val_loader),
         device=device,
         config=config,
     )
