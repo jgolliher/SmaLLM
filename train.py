@@ -19,8 +19,12 @@ from smallm.data import PackedPretrainingDataset
 
 # --- Config ---------------------------------------------------------------
 SEQ_LEN = 1024
-MICRO_BATCH = 16  # per-step micro-batch; lower if you hit OOM
+MICRO_BATCH = 24  # per-step micro-batch; lower if you hit OOM
 GRAD_ACCUM = 8  # effective batch = MICRO_BATCH * GRAD_ACCUM
+# Token positions whose logits are materialized at once when computing the loss.
+# The output head is the single largest VRAM consumer for a small model with a
+# large vocab; chunking caps it (see SmaLLM._chunked_loss). None = full logits.
+LOSS_CHUNK_SIZE = 8192
 NUM_WORKERS = 4
 VAL_MOD = 1000  # ~1/VAL_MOD of documents are held out for validation
 
@@ -90,6 +94,7 @@ def main():
         n_heads=12,
         n_layers=12,
         max_seq_len=SEQ_LEN,
+        loss_chunk_size=LOSS_CHUNK_SIZE,
     ).to(device)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"model parameters: {n_params:,}  |  device: {device}")

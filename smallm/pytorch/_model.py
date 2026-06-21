@@ -5,6 +5,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from ._layers import TransformerBlock, precompute_freqs_cis
 
@@ -32,6 +33,7 @@ class SmaLLM(nn.Module):
         n_layers: int,
         max_seq_len: int,
         dropout: float = 0.0,
+        loss_chunk_size: int | None = 8192,
     ):
         """Initializes the main language model.
 
@@ -42,11 +44,17 @@ class SmaLLM(nn.Module):
             n_layers: The depth or total number of Transformer blocks to stack.
             max_seq_len: Maximum sequence context window length.
             dropout: Dropout rate. Defaults to 0.0 for pre-training.
+            loss_chunk_size: Number of token positions whose logits are
+                materialized at once when computing the training loss. Smaller
+                values trade a little recompute for much lower peak VRAM (see
+                :meth:`_chunked_loss`). ``None`` disables chunking and falls back
+                to the classic full-logits path (which also returns the logits).
         """
 
         super().__init__()
         self.max_seq_len = max_seq_len
         self.n_layers = n_layers
+        self.loss_chunk_size = loss_chunk_size
 
         # Embeddings
         self.token_embedding = nn.Embedding(vocab_size, d_model)
@@ -105,8 +113,12 @@ class SmaLLM(nn.Module):
 
         Returns:
              A tuple containing:
-                * logits (torch.Tensor): Token probability scores before softmax,
-                    shape (B, T, vocab_size).
+                * logits (torch.Tensor or None): Token probability scores before
+                    softmax, shape (B, T, vocab_size). This is ``None`` on the
+                    memory-efficient training path (``targets`` given and
+                    ``loss_chunk_size`` set), because the full logits tensor is
+                    never materialized; see :meth:`_chunked_loss`. It is returned
+                    for inference (no ``targets``) and when chunking is disabled.
                 * loss (torch.Tensor or None): Calculated cross-entropy scalar loss
                     value if targets evaluated, otherwise None.
 
@@ -131,15 +143,96 @@ class SmaLLM(nn.Module):
             x = block(x, freqs_cis)
 
         x = self.ln_f(x)
-        logits = self.lm_head(x)  # Shape: (B, T, vocab_size)
 
-        loss = None
-        if targets is not None:
-            # Flatten tensors for cross-entropy computation (B * T, vocab_size) vs (B * T)
+        # Inference (no targets): materialize the full logits as the caller needs
+        # them to sample. The big (B, T, vocab) tensor is unavoidable here, but
+        # inference has no backward pass, so nothing is saved for gradients.
+        if targets is None:
+            logits = self.lm_head(x)  # Shape: (B, T, vocab_size)
+            return logits, None
+
+        # Classic path: full logits + a single cross-entropy. Kept for callers
+        # that explicitly want the logits during training and have the VRAM.
+        if self.loss_chunk_size is None:
+            logits = self.lm_head(x)
             loss = F.cross_entropy(
                 logits.view(-1, logits.size(-1)),
                 targets.view(-1),
                 ignore_index=-100,  # Masked prompts during fine-tuning
             )
+            return logits, loss
 
-        return logits, loss
+        # Memory-efficient training path: never build the full logits tensor.
+        return None, self._chunked_loss(x, targets)
+
+    def _chunked_loss(self, x: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Cross-entropy loss without ever materializing the full logits tensor.
+
+        Why this exists:
+            The output head projects every position to the vocabulary, so the
+            logits have shape (B*T, vocab_size). For a small model with a large
+            vocabulary this single tensor dominates VRAM: the bf16 logits, the
+            fp32 copy that ``cross_entropy`` makes internally under autocast, and
+            the softmax probabilities autograd saves for backward together cost
+            several GB, far more than the rest of the network combined.
+
+        The two ideas (see also the project notes):
+            1. Chunk the positions. We loop over the B*T rows in blocks of
+               ``loss_chunk_size`` and only ever hold one block of logits at a
+               time, so peak logit memory drops from (B*T, vocab) to
+               (chunk, vocab).
+            2. Checkpoint each block. A plain loop would still lose the savings
+               at backward, because autograd keeps every block's logits alive
+               until ``.backward()`` runs. Wrapping each block in
+               ``checkpoint`` discards its logits after the forward and
+               recomputes them block-by-block during backward, so the blocks
+               never coexist in either direction. This trades a little extra
+               compute (one recomputed head matmul per block) for the memory.
+               ``use_reentrant=False`` is the modern checkpoint variant and
+               preserves the bf16 autocast state during the recompute.
+
+        Numerics:
+            We accumulate the summed loss over blocks and divide once by the
+            number of non-ignored targets at the end. That is bit-for-bit the
+            same as a single ``cross_entropy(..., reduction="mean")`` over all
+            positions, including correct handling of ``-100`` masked targets
+            (whose count varies per block during fine-tuning).
+
+        Args:
+            x: Final hidden states after ``ln_f``, shape (B, T, C).
+            targets: Target token indices, shape (B, T). ``-100`` is ignored.
+
+        Returns:
+            torch.Tensor: The scalar mean cross-entropy loss.
+        """
+        x = x.reshape(-1, x.size(-1))  # (B*T, C)
+        targets = targets.reshape(-1)  # (B*T,)
+        chunk = self.loss_chunk_size
+
+        # Total valid (non-ignored) targets, computed once for the final mean.
+        n_valid = (targets != -100).sum().clamp(min=1)
+
+        loss_sum = x.new_zeros((), dtype=torch.float32)
+        for start in range(0, x.size(0), chunk):
+            x_chunk = x[start : start + chunk]
+            t_chunk = targets[start : start + chunk]
+            loss_sum = loss_sum + checkpoint(
+                self._loss_on_chunk, x_chunk, t_chunk, use_reentrant=False
+            )
+
+        return loss_sum / n_valid
+
+    def _loss_on_chunk(
+        self, x_chunk: torch.Tensor, t_chunk: torch.Tensor
+    ) -> torch.Tensor:
+        """Summed cross-entropy for one block of positions (the checkpointed unit).
+
+        Projecting to the vocabulary and reducing happen together inside the
+        checkpoint, so the (chunk, vocab) logits live only for the duration of
+        this call and are recomputed, not stored, for backward. ``reduction``
+        is ``"sum"`` because the caller divides by the global valid-token count.
+        """
+        logits = self.lm_head(x_chunk)  # (chunk, vocab_size)
+        return F.cross_entropy(
+            logits, t_chunk, ignore_index=-100, reduction="sum"
+        )
