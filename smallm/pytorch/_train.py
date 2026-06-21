@@ -366,6 +366,7 @@ class Trainer:
                 self.val_iter is not None
                 and cfg.eval_every
                 and (step % cfg.eval_every == 0 or step == cfg.max_steps - 1)
+                and step != 0  # Do NOT run on the first step!
             ):
                 val_loss = self._evaluate()
                 tqdm.write(f"step {step:5d} | val_loss {val_loss:.4f}")
